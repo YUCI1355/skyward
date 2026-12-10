@@ -1,8 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use skyward_config::{ramdisk, DeviceConfig};
-#[cfg(target_os = "android")]
-use skyward_programs::secure::Started;
 use skyward_sys::{bcb, Power};
 use skyward_vab::SnapshotState;
 use std::path::{Path, PathBuf};
@@ -17,8 +15,6 @@ mod filework;
 mod haptics;
 #[cfg(target_os = "android")]
 mod input;
-#[cfg(target_os = "android")]
-mod keys;
 #[cfg(target_os = "android")]
 mod merge;
 #[cfg(target_os = "android")]
@@ -41,8 +37,6 @@ mod systems;
 mod ui;
 #[cfg(target_os = "android")]
 mod updates;
-#[cfg(any(target_os = "android", test))]
-mod waveform;
 #[cfg(target_os = "android")]
 mod wipe;
 #[cfg(target_os = "android")]
@@ -116,19 +110,13 @@ enum Cmd {
     /// merge where it has not begun, and follow it to its end.
     #[cfg(target_os = "android")]
     Merge,
-    /// Keep the configuration's programs that this phone runs, and those
-    /// its partitions name for its keys, going until stopped.
+    /// Keep the configuration's services that this phone runs going until
+    /// stopped.
     #[cfg(target_os = "android")]
     Services {
         #[arg(long, default_value = "/skyward/device.toml")]
         config: String,
     },
-    /// Print what the installed system's partitions say to do to use the
-    /// phone's keys, in order, and do none of it. A build of the hardware
-    /// the phone's init names as the phone starts is named first where it
-    /// has no name yet.
-    #[cfg(target_os = "android")]
-    Keys,
     /// List the display connectors, their modes, CRTCs and planes.
     #[cfg(target_os = "android")]
     Kms {
@@ -163,8 +151,7 @@ enum Cmd {
     },
     /// Set the system clock from the RTC and the offset Android keeps on
     /// persist, as the recovery does when it starts, and print the time in
-    /// China, whose zone the clock keeps until the installed system's is
-    /// known or another is chosen.
+    /// China, the first of the time zones the settings offer.
     #[cfg(target_os = "android")]
     Clock,
     /// Say whether a service has registered with the phone's service
@@ -288,23 +275,13 @@ fn main() -> Result<()> {
         Cmd::Umount => skyward_vab::unmount_partitions(booted_slot()?),
         #[cfg(target_os = "android")]
         Cmd::Services { config } => {
-            let slot = booted_slot()?;
-            let props = skyward_info::installed_props(slot)?;
-            let cfg = DeviceConfig::load(&config)?;
-            let services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
-            let libraries = secure::libraries()?;
-            services::start(&services, libraries.as_deref())?;
-            keys::start(&keys::found(slot, libraries.as_deref())?.steps?, &module_folders(&cfg)?)?;
+            let props = skyward_info::installed_props(booted_slot()?)?;
+            let mut services = DeviceConfig::load(&config)?.services;
+            services.retain(|s| s.runs_on(&props));
+            services::start(&services, secure::libraries()?.as_deref())?;
             loop {
                 std::thread::park();
             }
-        }
-        #[cfg(target_os = "android")]
-        Cmd::Keys => {
-            for line in keys::describe(&keys::found(booted_slot()?, secure::libraries()?.as_deref())?.steps?) {
-                println!("{line}");
-            }
-            Ok(())
         }
         #[cfg(target_os = "android")]
         Cmd::Kms { card } => {
@@ -332,8 +309,7 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Clock => {
             let ms = skyward_sys::clock::set_from_rtc()?;
-            let china = skyward_ui::app::listed(skyward_ui::app::FIRST_ZONE).context("the first zone is one listed")?;
-            println!("{}", skyward_ui::fmt::datetime(skyward_ui::Lang::En, (ms / 1000) as i64, skyward_ui::fmt::rules(china)));
+            println!("{}", skyward_ui::fmt::datetime(skyward_ui::Lang::En, (ms / 1000) as i64, 0));
             Ok(())
         }
         #[cfg(target_os = "android")]
@@ -410,13 +386,8 @@ fn main() -> Result<()> {
         Cmd::Data { credential, close: false } => {
             use skyward_crypto::data;
             let binder = skyward_binder::driver::Binder::open()?;
-            // A partition the phone's table has encrypted in no way opens
-            // with no key service.
-            let service = match data::keyed()? {
-                true => Some(skyward_crypto::keymint::KeyMint::open(&binder)?),
-                false => None,
-            };
-            let opening = data::open_without_credential(service.as_ref())?;
+            let service = skyward_crypto::keymint::KeyMint::open(&binder)?;
+            let opening = data::open_without_credential(&service)?;
             match &opening.mounted {
                 Some(mounted) => {
                     if let Some(checked) = &mounted.checked {
@@ -429,8 +400,8 @@ fn main() -> Result<()> {
             }
             let mut closed = opening.closed;
             let asked = closed.iter().find(|c| !c.made_up).map(|c| c.user);
-            if let (Some(credential), Some(user), Some(service)) = (&credential, asked, &service) {
-                closed = data::unlock(service, &closed, user, credential.as_bytes())?;
+            if let (Some(credential), Some(user)) = (&credential, asked) {
+                closed = data::unlock(&service, &closed, user, credential.as_bytes())?;
             }
             for c in &closed {
                 match &c.why {
@@ -447,15 +418,7 @@ fn main() -> Result<()> {
         Cmd::Ui { config, font, mono, unlock, dump } => {
             let cfg = DeviceConfig::load(&config)?;
             let start = if unlock { skyward_ui::app::Screen::Decrypt } else { skyward_ui::app::Screen::Home };
-            // The programs the recovery service started for the phone's
-            // keys are read from the partitions again, as it read them;
-            // where they do not show, it started none.
-            let mut programs = cfg.services.clone();
-            match booted_slot().and_then(|slot| keys::found(slot, secure::libraries()?.as_deref())?.steps) {
-                Ok(steps) => programs.extend(keys::programs(&steps)),
-                Err(e) => eprintln!("the programs of the phone's keys are not known: {e:#}"),
-            }
-            ui::run(&cfg, &programs, &font, &mono, bcb::Request::default(), start, dump.as_deref())
+            ui::run(&cfg, &font, &mono, bcb::Request::default(), start, dump.as_deref(), None)
         }
     }
 }
@@ -508,15 +471,10 @@ fn lp(super_dev: &Path, slot: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-/// The folders of the module sources the configuration lists, in the
-/// order a module is looked for in them.
-fn module_folders(cfg: &DeviceConfig) -> Result<Vec<PathBuf>> {
-    cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect()
-}
-
 /// Load `names` from the module sources the configuration lists.
 fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
-    skyward_modules::load(&module_folders(cfg)?, names)
+    let dirs = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+    skyward_modules::load(&dirs, names)
 }
 
 /// Start the recovery's own logd where it needs libraries of the installed
@@ -527,23 +485,20 @@ fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
 /// read from the partitions just mounted: on the 13 Ultra, the touchscreen
 /// driver and the touch processing. Of the programs the configuration
 /// names, only those this phone's build of the hardware runs are started.
-/// The programs that use the phone's keys come after them, as `found`
-/// among the phone's partitions: where what the partitions say could not
-/// be made out, the phone's devices are up before that is said.
 #[cfg(target_os = "android")]
-fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Found>) -> Result<()> {
+fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
     let nodes = skyward_sys::ueventd::apply()?;
     skyward_sys::kmsg(&format!("{nodes} device nodes given the owner their phone describes"))?;
     let props = skyward_info::installed_props(slot)?;
     adopt_installed_version(&props)?;
     // Without logd the phone's own programs still run, and only what they
     // log is lost, so why it did not start goes to the kernel log.
-    if let Some(logd) = &cfg.logd
-        && let Err(e) = start_logd(logd)
-    {
-        skyward_sys::kmsg(&format!("logd not started: {e:#}"))?;
+    if let Some(logd) = &cfg.logd {
+        if let Err(e) = start_logd(logd) {
+            skyward_sys::kmsg(&format!("logd not started: {e:#}"))?;
+        }
     }
-    let services: Vec<Started> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().map(Started::from).collect();
+    let services: Vec<_> = cfg.services.iter().filter(|s| s.runs_on(&props)).cloned().collect();
     // The drivers ask for their firmware by name, and the kernel looks only
     // in folders of its own unless told to pass on what it does not find
     // there to ueventd, which looks in the recovery's firmware folders.
@@ -558,64 +513,64 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     for path in load_modules(cfg, &cfg.modules.load)? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
+    // The wireless chip's firmware is brought up as the recovery starts, not
+    // when its page is opened: the driver waits some twenty seconds for the
+    // modem's data service before it makes its interface, and that wait is
+    // better spent before the owner asks for the WLAN than behind the
+    // switch. Why it cannot be brought up goes to the kernel log, as the
+    // page starts it again if it is not there.
+    if let Some(wlan) = &cfg.wlan {
+        // A module this build cannot find in time must not keep the
+        // touchscreen's services from starting: the WLAN's page starts it
+        // again when opened, the services are not started a second time.
+        match load_modules(cfg, &wlan.modules) {
+            Ok(paths) => {
+                for path in paths {
+                    skyward_sys::kmsg(&format!("loaded {} with the WLAN", path.display()))?;
+                }
+            }
+            Err(e) => skyward_sys::kmsg(&format!("the WLAN's modules were not loaded: {e:#}"))?,
+        }
+        for write in &wlan.writes {
+            match std::fs::write(&write.path, &write.value) {
+                Ok(()) => skyward_sys::kmsg(&format!("wrote {} to {} with the WLAN's driver loading", write.value, write.path))?,
+                Err(e) => skyward_sys::kmsg(&format!("{} was not written: {e}", write.path))?,
+            }
+        }
+    }
     if !cfg.owners.is_empty() {
         let handed = hand_over(&cfg.owners)?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
     }
-    // The programs that use the phone's keys are linked against libraries
-    // the recovery's own folder does not hold, so these are in place before
-    // any of them starts.
-    if let Some(libraries) = &cfg.libraries {
-        place_libraries(libraries)?;
-    }
-    // What the phone describes is known wherever its partitions could be
-    // read at all; what they say of its keys may still not be.
-    let (described, found) = match found {
-        Ok(found) => (found.described, found.steps),
-        Err(e) => (Vec::new(), Err(e)),
-    };
-    // What either service directory has to know of, it has to know before
-    // anything registers with it, so both are told of the configuration's
-    // programs and of those that use the phone's keys together.
-    let key_programs = found.as_deref().map(keys::programs).unwrap_or_default();
-    let programs = || services.iter().map(|p| &p.service).chain(&key_programs);
-    let hardware: Vec<String> = programs().filter_map(|s| s.ready_hardware_service.clone()).collect();
+    let hardware: Vec<String> = services.iter().filter_map(|s| s.ready_hardware_service.clone()).collect();
     if !hardware.is_empty() {
         secure::prepare_hardware_directory(&hardware)?;
         skyward_sys::kmsg("the directory for the phone's hardware services can run")?;
     }
-    // A program that registers with the service directory needs the
-    // directory to know the phone describes what it registers, and so does
-    // the secure element service where the recovery serves it. The WLAN's
-    // supplicant registers whenever the WLAN is turned on, and the
-    // directory can no longer start again by then: the key service
-    // registers with it below, and nothing would register that again.
-    let mut registering: Vec<String> = programs().flat_map(|s| s.ready_service.iter().chain(&s.registers).cloned()).collect();
-    if found.as_deref().is_ok_and(keys::serves_elements) {
-        registering.push(skyward_omapi::SERVICE.to_string());
-    }
+    // Only a program that has to register with the service directory needs
+    // the directory to know the phone describes it. The WLAN's supplicant
+    // registers whenever the WLAN is turned on, and the directory can no
+    // longer start again by then: the key service registers with it below,
+    // and nothing would register that again.
+    let mut registering: Vec<String> = services.iter().flat_map(|s| s.ready_service.iter().chain(&s.registers).cloned()).collect();
     registering.extend(cfg.wlan.iter().map(|w| w.service.clone()));
-    // A program may register more than the recovery waits for, as the
-    // WLAN's supplicant registers its maker's own service beside
-    // Android's, and ends where the directory turns one of them away. So
-    // the directory is told of all the phone describes, as the phone's
-    // own is.
-    let mut told = registering.clone();
-    told.extend(described.into_iter().filter(|name| !registering.contains(name)));
-    if !told.is_empty() {
-        secure::publish_descriptions(&told)?;
-        skyward_sys::kmsg(&format!("the service directory is told of {} of the phone's own services", told.len()))?;
+    let files: Vec<String> = services.iter().filter_map(|s| s.description.clone()).collect();
+    if !registering.is_empty() || !files.is_empty() {
+        // The descriptions are copied before the directory restarts, and a
+        // service that does not come back to it in time leaves them copied
+        // all the same: the touchscreen's, and the ones the pages need, are
+        // what the restart was for, and one that is slow must not stop the
+        // phone's own programs from starting.
+        match secure::publish_descriptions(&registering, &files) {
+            Ok(described) => skyward_sys::kmsg(&format!("{described} of the phone's own service descriptions published"))?,
+            Err(e) => skyward_sys::kmsg(&format!("not every service came back to the directory: {e:#}"))?,
+        }
     }
     let libraries = secure::libraries()?;
     if let Some(dir) = &libraries {
         skyward_sys::kmsg(&format!("the phone's own libraries are at {}", dir.display()))?;
     }
     services::start(&services, libraries.as_deref())?;
-    let steps = found.context("make out from the phone's partitions how its keys are used")?;
-    for line in keys::describe(&steps) {
-        skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
-    }
-    keys::start(&steps, &module_folders(cfg)?)?;
     agree_on_the_notes_key(&registering)
 }
 
@@ -641,10 +596,23 @@ fn hand_over(owners: &[skyward_config::Owners]) -> Result<usize> {
     for run in owners {
         let (uid, gid) = (id(&run.user)?, id(&run.group)?);
         for path in &run.paths {
-            skyward_sys::wait_file(Path::new(path), FILES_MADE).context("wait for a file the modules just loaded make")?;
-            std::os::unix::fs::chown(path, Some(uid), Some(gid)).with_context(|| format!("give {path} to {}:{}", run.user, run.group))?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(run.mode))
-                .with_context(|| format!("give {path} the mode {:o}", run.mode))?;
+            // A node the modules have not made yet is not a reason to stop:
+            // the programs this recovery starts next are the point, and a node
+            // that arrives late keeps root's ownership until the recovery
+            // restarts. Only an account the phone does not have is fatal, and
+            // that is checked above.
+            if let Err(e) = skyward_sys::wait_file(std::path::Path::new(path), FILES_MADE) {
+                skyward_sys::kmsg(&format!("{path} was not given to {}:{}: {e:#}", run.user, run.group))?;
+                continue;
+            }
+            if let Err(e) = std::os::unix::fs::chown(path, Some(uid), Some(gid)) {
+                skyward_sys::kmsg(&format!("{path} keeps root: {e}"))?;
+                continue;
+            }
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(run.mode)) {
+                skyward_sys::kmsg(&format!("{path} keeps its mode: {e}"))?;
+                continue;
+            }
             handed += 1;
         }
     }
@@ -668,24 +636,16 @@ const LOGD_READY: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(target_os = "android")]
 fn start_logd(logd: &skyward_config::Logd) -> Result<()> {
     for library in &logd.libraries {
-        services::place(Path::new(library), Path::new(RECOVERY_LIBRARIES))?;
+        let from = Path::new(library);
+        let to = Path::new(RECOVERY_LIBRARIES).join(from.file_name().expect("the configuration names each library's file"));
+        let mut part = to.clone().into_os_string();
+        part.push(".part");
+        std::fs::copy(from, &part).with_context(|| format!("copy {library} to {}", Path::new(&part).display()))?;
+        std::fs::rename(&part, &to).with_context(|| format!("put {} in place", to.display()))?;
     }
     skyward_sys::set_prop("ctl.start", "logd")?;
     skyward_sys::wait_prop("logd.ready", "true", LOGD_READY)?;
     skyward_sys::kmsg(&format!("logd runs with {} libraries of the installed system", logd.libraries.len()))
-}
-
-/// Put the libraries the phone keeps where a recovery's loader does not
-/// look beside the recovery's own, and say how many are there: the programs
-/// that use the phone's keys are linked against them, and on a phone whose
-/// partitions were built against no bundle of libraries that the recovery
-/// carries, nothing else puts them within reach.
-#[cfg(target_os = "android")]
-fn place_libraries(libraries: &skyward_config::Libraries) -> Result<()> {
-    for library in &libraries.paths {
-        services::place(Path::new(library), Path::new(RECOVERY_LIBRARIES))?;
-    }
-    skyward_sys::kmsg(&format!("{} of the phone's own libraries put beside the recovery's", libraries.paths.len()))
 }
 
 /// Have the parts of the secure world that keep keys agree on the key they
@@ -777,6 +737,43 @@ fn recovery() -> Result<()> {
         std::fs::set_permissions(skyward_sys::RUN, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("open {} to the recovery's other users", skyward_sys::RUN))?;
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
+        // A program that panics leaves its reason on the kernel log, which
+        // is the one place a recovery's own words outlive it.
+        std::panic::set_hook(Box::new(|info| {
+            let _ = skyward_sys::kmsg(&format!("skyward panicked: {info}"));
+        }));
+        // Wireless debugging, where it was kept on, is asked for before adbd
+        // starts: it reads the port as it comes up, and restarting it after
+        // the port is asked for would drop the cable's connection for the
+        // seconds it takes to come back.
+        let kept = crate::settings::read().ok();
+        let settings = kept.as_ref().and_then(|k| k.settings());
+        if settings.is_some_and(|s| s.wireless_adb) {
+            skyward_sys::set_prop("service.adb.tcp.port", "5555")?;
+        }
+        // A page shown before the partitions are mounted is skipped where
+        // the owner asked for the pages at once.
+        let no_splash = settings.is_some_and(|s| s.no_splash);
+        // OPPO's phoenix counts the seconds a recovery may take and restarts
+        // the phone when they run out: 300 of them on the OnePlus Turbo 6V,
+        // which the pages never hear, so the phone restarted in the middle of
+        // being used. The countdown ends with the service that keeps it, and
+        // the recovery needs none of what it does.
+        if skyward_sys::prop("init.svc.phoenix_recovery").is_some() {
+            skyward_sys::set_prop("ctl.stop", "phoenix_recovery")?;
+            skyward_sys::kmsg("the phone's recovery countdown is stopped")?;
+        }
+        // The hardware service directory is linked against the bootstrap
+        // linker of the runtime package, and this recovery's ramdisk carries
+        // neither the package nor the link to it: every start ends with
+        // ENOENT, and init starts it again, so the kernel log fills with a
+        // pair of lines every second and the CPUs with the restarts. The
+        // phone's own services are all described in AIDL and answer to the
+        // directory in /system/bin, which runs.
+        if skyward_sys::prop("init.svc.hwservicemanager").is_some() {
+            skyward_sys::set_prop("ctl.stop", "hwservicemanager")?;
+            skyward_sys::kmsg("the hardware service directory is left stopped")?;
+        }
         // A recovery that ended with a function of its own in the port took
         // the port with it; going through "none" takes that function off.
         if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != "adb") {
@@ -809,11 +806,10 @@ fn recovery() -> Result<()> {
         // off is taken up again as a retry; one that follows the kernel
         // stopping is not started at all.
         #[cfg(target_os = "android")]
-        if let bcb::Work::Update(update) = &request.work
-            && update.retry == 0
-            && !ui::panicked()
-        {
-            bcb::write(&misc, &message.with_retry(1))?;
+        if let bcb::Work::Update(update) = &request.work {
+            if update.retry == 0 && !ui::panicked() {
+                bcb::write(&misc, &message.with_retry(1))?;
+            }
         }
         // The kernel starts the clock from the RTC, days after 1970 on these
         // phones; the screen and the files written still work without the
@@ -842,12 +838,26 @@ fn recovery() -> Result<()> {
             // partitions the system asks for, as in Android's own recovery:
             // erasing them, which may take super with them, and undoing
             // shared blocks, which writes to the slot's own.
-            let mut programs = cfg.services.clone();
-            if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
-                programs.extend(prepare(&cfg, booted_slot()?)?);
-            }
             let root = Path::new("/");
-            ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), request, Screen::Home, None)
+            let (font, mono) = (root.join(ramdisk::FONT), root.join(ramdisk::MONO));
+            // The panel is given something to show before the partitions are
+            // mounted: that takes seconds, and the panel would be dark for
+            // them.
+            let first = if no_splash {
+                None
+            } else {
+                match ui::splash(&font, &mono) {
+                    Ok(surface) => Some(surface),
+                    Err(e) => {
+                        skyward_sys::kmsg(&format!("the panel was not given a first frame: {e:#}"))?;
+                        None
+                    }
+                }
+            };
+            if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
+                prepare(&cfg, booted_slot()?)?;
+            }
+            ui::run(&cfg, &font, &mono, request, Screen::Home, None, first)
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -860,12 +870,10 @@ fn recovery() -> Result<()> {
 }
 
 /// Map and mount the slot's partitions from super, then bring up what runs
-/// from them, and give the programs the partitions name for the phone's
-/// keys, which the recovery keeps running from then on. Recovery has to
-/// stay usable when super cannot be mounted, as after it is wiped, so the
-/// reason goes to the kernel log instead.
+/// from them. Recovery has to stay usable when super cannot be mounted, as
+/// after it is wiped, so the reason goes to the kernel log instead.
 #[cfg(target_os = "android")]
-fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_config::Service>> {
+fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<()> {
     match skyward_vab::mount_partitions(slot) {
         Ok(mounts) => {
             for d in &mounts.damaged {
@@ -874,21 +882,15 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
             for m in &mounts.partitions {
                 skyward_sys::kmsg(&format!("mounted {} on {} ({})", m.partition, m.mount_point.display(), m.filesystem))?;
             }
-            let found = secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref()));
-            let steps = found.as_ref().ok().and_then(|found| found.steps.as_deref().ok());
-            let programs = steps.map(keys::programs).unwrap_or_default();
             // Without them the screen still shows and the keys still work,
             // so this reason goes to the kernel log as well.
-            if let Err(e) = bring_up(cfg, slot, found) {
+            if let Err(e) = bring_up(cfg, slot) {
                 skyward_sys::kmsg(&format!("devices not brought up: {e:#}"))?;
             }
-            Ok(programs)
         }
-        Err(e) => {
-            skyward_sys::kmsg(&format!("partitions not mounted: {e:#}"))?;
-            Ok(Vec::new())
-        }
+        Err(e) => skyward_sys::kmsg(&format!("partitions not mounted: {e:#}"))?,
     }
+    Ok(())
 }
 
 fn info(config: &str) -> Result<()> {
@@ -940,19 +942,7 @@ fn identify(path: &Path) -> Result<()> {
                 println!("all user data is erased once it is in, after the user agrees");
             }
         }
-        Package::Image(image) => {
-            let how = if image.layout.sparse { ", in the sparse format" } else { "" };
-            println!("an image of {:?}, {} bytes in its partition{how}", image.kind, image.layout.size);
-            #[cfg(target_os = "android")]
-            {
-                use skyward_install::image::{named, targets};
-                let name = path.file_name().and_then(|name| name.to_str()).map(named);
-                let logical = skyward_vab::slot_names(booted_slot()?)?;
-                for target in targets(image.kind, name, Path::new(skyward_block::BY_NAME), &logical)? {
-                    println!("for {}, {:?}", target.name, target.place);
-                }
-            }
-        }
+        Package::Image(kind) => println!("{kind:?}, for {}", kind.partitions().join(" or ")),
         Package::Script => println!("a zip that installs itself with a script"),
         Package::System(c) => {
             println!("the system {} {} ({}), to install beside the installed one", c.manifest.name, c.manifest.version, c.manifest.id);

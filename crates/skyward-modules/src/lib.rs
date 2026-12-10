@@ -14,7 +14,13 @@ pub fn source_dir(source: &str) -> Result<PathBuf> {
         "vendor_boot" => "/lib/modules",
         "vendor_dlkm" => "/vendor_dlkm/lib/modules",
         "vendor" => "/vendor/lib/modules",
-        "system_dlkm" => "/system_dlkm/flatten/lib/modules",
+        // Turbo 6 (PLU110) mounts system_dlkm plain: the kernel's own modules
+        // sit at /system_dlkm/lib/modules, and modules.dep names them as
+        // /system/... so the base has to be this folder. Do not probe with
+        // is_dir() here: bring_up runs before system_dlkm is mounted, the
+        // probe fails, and the fallback sends every lookup to a folder that
+        // does not exist. rfkill.ko lives only in this partition.
+        "system_dlkm" => "/system_dlkm/lib/modules",
         _ => bail!("unknown module source {source:?}"),
     }))
 }
@@ -23,6 +29,12 @@ pub fn source_dir(source: &str) -> Result<PathBuf> {
 /// comes from the first of `dirs` that holds it, and its dependencies from
 /// that directory's modules.dep; a module the kernel already has counts as
 /// loaded. Returns the files loaded, dependencies first.
+///
+/// A dependency named by one directory's modules.dep may live in another: the
+/// GKI split keeps rfkill in system_dlkm while vendor_dlkm's table lists it,
+/// and the partition holding it is mounted later than the one holding the
+/// table. So a file the graph names is looked for in every directory before
+/// it is called missing.
 pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
     let mut loaded = Vec::new();
     for name in names {
@@ -33,9 +45,12 @@ pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
             .ok_or_else(|| anyhow!("{file} is in none of {dirs:?}"))?;
         let graph = parse_dep(dir)?;
         for m in graph.load_order(std::slice::from_ref(&file)) {
-            let path = graph
-                .resolve_path(&m)
-                .ok_or_else(|| anyhow!("{m} is listed in {}/modules.dep but missing", dir.display()))?;
+            let path = graph.resolve_path(&m).or_else(|| {
+                // Not beside the table that named it: look in the other
+                // sources, the one holding it may have been mounted after.
+                dirs.iter().map(|d| d.join(&m)).find(|p| p.is_file())
+            });
+            let path = path.ok_or_else(|| anyhow!("{m} is listed in {}/modules.dep but missing", dir.display()))?;
             insmod(&path, "")?;
             loaded.push(path);
         }
