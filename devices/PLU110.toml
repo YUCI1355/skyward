@@ -1,0 +1,286 @@
+# 一加 Turbo 6（PLU110 / OP60F0L1）
+#
+# 基于 TvTzzz 的 Turbo 6V (OP64D3L1) 配置，按 PLU110 实测参数改写，
+# 并参考 BkaNeko 的 xaga (Redmi Note 11T Pro) 配置补全 [[owners]] 等段。
+#
+# 差异项：
+#   SoC      SM7635 → SM8735（骁龙 8s Gen 4）
+#   平台     volcano → sun
+#   WLAN     qca_cld3_qca6750 → qca_cld3_wcn7750
+#   振动 f0  1728 → 1656（实测）
+#   对角线   6.7" → 6.83"
+
+[device]
+codename = "PLU110"
+brand = "OnePlus"
+model = "PLU110 (一加 Turbo 6)"
+ab = true
+soc = { hans = "高通 骁龙 8s Gen 4", hant = "高通 驍龍 8s Gen 4", en = "Qualcomm Snapdragon 8s Gen 4" }
+# 默认 ro.build.display.id = PLU110_16.0.10.600(CN01)
+os_version_prop = "ro.build.display.id"
+
+[display]
+width = 1272
+height = 2772
+density = 560
+diagonal = 6.83
+# 实测（dumpsys display）：四角均为 radius=169
+# 中心点 TopLeft(169,169) TopRight(1103,169) BottomRight(1103,2603) BottomLeft(169,2603)
+corner_radius = 169
+
+[modules]
+# 屏幕触摸: Synaptics S3910（vw/BOE），外挂在 OPPO 的 HBP(hbp_core) 层之下。
+# 依赖链按 lsmod 的 refcount 排的。
+# 顺序有讲究：rfkill 只存在于 system_dlkm，而 vendor_dlkm 的 modules.dep
+# 也列了它。若 system_dlkm 排在后面，依赖表会先在 vendor_dlkm 读到 rfkill
+# 却找不到文件，load() 当场返回，后面的 hand_over 与服务全部不执行。
+sources = ["vendor_boot", "system_dlkm", "vendor_dlkm", "vendor"]
+load = [
+    "oplus_bsp_tp_common",
+    "oplus_bsp_tp_custom",
+    "oplus_bsp_tp_notify",
+    "oplus_bsp_fw_update",
+    "oplus_bsp_synaptics_tcm2",
+    # Turbo 6 比 6V 多这一个：oplus_bsp_tp_syna_common 依赖它
+    "oplus_bsp_tp_tcm_S3910",
+    "oplus_bsp_tp_syna_common",
+    "oplus_hbp_core",
+    "oplus_bsp_tp_hbp_syna_s3910",
+]
+
+# TODO: 触摸初始化写值待确定。一加 HBP 层节点在
+#   /sys/class/synaptics_tcm_hbp/tcm0/
+#   /sys/class/hbp_core/hbp_core/
+# 需要对照原厂 init.touchDaemon.rc 确定。
+
+# WLAN 固件在 modem 分区
+[firmware]
+partition = "modem"
+
+# persist 挂载点（指纹模板、传感器校准、WLAN MAC）
+[partitions]
+mounted = ["persist"]
+
+# ---- 服务 ----
+
+# 安全世界通信守护
+[[service]]
+path = "/vendor/bin/qseecomd"
+libraries = ["/system/lib64", "/vendor/lib64"]
+user = "root"
+groups = ["root", "drmrpc"]
+# 原厂 rc 里这个 socket 给别的程序连（init 建、init 传 fd）
+sockets = [{ name = "notify-topology", kind = "stream", mode = 0o660, user = "system", group = "drmrpc" }]
+
+# 密钥服务
+[[service]]
+path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
+libraries = ["/system/lib64", "/vendor/lib64"]
+ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
+registers = [
+    "android.hardware.security.keymint.IRemotelyProvisionedComponent/default",
+    "android.hardware.security.secureclock.ISecureClock/default",
+    "android.hardware.security.sharedsecret.ISharedSecret/default",
+]
+user = "system"
+groups = ["system", "drmrpc"]
+
+# 启动槽控制
+[[service]]
+path = "/vendor/bin/hw/android.hardware.boot-service.qti"
+libraries = ["/system/lib64", "/vendor/lib64"]
+ready_service = "android.hardware.boot.IBootControl/default"
+user = "root"
+groups = ["root"]
+
+# 触摸 HAL —— 必须启动，否则 /dev/input/eventN 一条事件都没有。
+# 驱动（oplus_bsp_tp_hbp_syna_s3910 + oplus_hbp_core）只通过 /dev/hbp0、
+# /dev/tcm0 跟 HAL 交换数据，坐标由这个 HAL 生成。
+# 必须在 gatekeeper 之前启动，否则等 HBP 超时。
+[[service]]
+path = "/odm/bin/hw/vendor-oplus-hardware-touch-V2-hbp5-service"
+libraries = ["/system/lib64", "/vendor/lib64", "/odm/lib64"]
+ready_service = "vendor.oplus.hardware.touch.IOplusTouch/default"
+user = "root"
+# 原厂 rc 的两行 group 合起来是这一串；inet / sdcard_r 已在内置账户表里
+groups = ["system", "everybody", "root", "gps", "radio", "inet", "sdcard_r", "sdcard_rw"]
+capabilities = ["SYS_NICE"]
+# HAL 起来时会给 touchDaemon 建这两个 dgram socket，没人连也不影响主逻辑
+sockets = [
+    { name = "hidl2touchdaemon_client", kind = "dgram", mode = 0o660, user = "root", group = "inet" },
+    { name = "hidl2touchdaemon_server", kind = "dgram", mode = 0o660, user = "root", group = "inet" },
+]
+
+[wlan]
+# rfkill 必须排在最前：GKI 把它放在 system_dlkm，vendor_dlkm 的 modules.dep
+# 不记录这条跨分区依赖，不显式写会报 "cfg80211: Unknown symbol rfkill_alloc"。
+# Turbo 6 的 WLAN 芯片是 WCN7750（对应「电竞 WiFi 芯片 G1」）。
+modules = ["rfkill", "icnss2", "qca_cld3_wcn7750"]
+# 写 1 之后 icnss2 拉起 WPSS、下载固件，然后 wlan0 出现。
+# 注意：从写到 wlan0 出现需要 30–40 秒（驱动向 modem 的 DMS 服务要 MAC）。
+writes = [{ path = "/sys/kernel/icnss/wpss_boot", value = "1" }]
+# recovery 的 ueventd 默认把 /dev/wlan 给 root，但 supplicant 跑在 wifi 身份下，
+# 必须交回 wifi:wifi 才打得开（这个 fork 的 [wlan] 没有 nodes 字段，
+# 改用下面的 [[owners]]）。
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://conn1.oppomobile.com/generate_204"
+
+# 振动：Turbo 6 的马达走 timed-output LED 接口（AW 系列驱动），
+# 内核没给 evdev force-feedback 设备。
+# 实测 f0 = 1656（165.6 Hz），max_brightness = 255。
+[haptics]
+led = "/sys/class/leds/vibrator"
+# 驱动开机第 9 秒就去 persist 找波形固件，那时分区还没挂上，失败后一直拒绝播放。
+# 分区挂好后写它一次即可。
+reload = "/sys/class/leds/vibrator/ram_update"
+# 亮度（brightness）对这个驱动没用：播放的是 RAM 里的波形，振幅只认 gain。
+# 驱动播完会把 gain 复位成 0x80，所以每次振动前都要重新写。
+gain = "/sys/class/leds/vibrator/gain"
+strength = { lightest = 0.2, strongest = 0.85 }
+
+[backup]
+# persist：指纹模板的总库、传感器校准、WLAN MAC
+# modemst1/2、fsg、fsc：基带与 IMEI
+# oplusstanvbk：高通 NV 项的完整备份（GPS/LTE/5G/GSM/CA 全在里）
+# oplusdycnvbk：NV ID 与内部版本标识
+efs = [
+    "modemst1", "modemst2", "fsg", "fsc", "persist",
+    "oplusstanvbk_a", "oplusdycnvbk",
+]
+# data 里由安全世界自己跟自身对齐的部分，备份跳过。
+# 逐项实测存在：tzstorage / qtee / fingerprint / fingerprint_ori / secure_element
+# （小米那套 mitee / goodix / fpdata 在这台机器上不存在，已去掉）
+data_skipped = [
+    "vendor/tzstorage",
+    "vendor/qtee",
+    "vendor/fingerprint",
+    "vendor/fingerprint_ori",
+    "vendor/secure_element",
+]
+
+[wipe]
+# 这台机器上实有的日志目录（逐项测过，原本写的那几个都不存在）
+logs = [
+    "/data/log",
+    "/data/logswitch",
+    "/data/persist_log",
+    "/data/debugging",
+    "/data/oplus",
+    "/data/vendor/olog",
+    "/data/vendor/oplus",
+    "/data/vendor/ramdump",
+    "/data/vendor/tombstones",
+]
+
+# 放在最后：gatekeeper 初始化很慢（约 20 秒），排在它后面的服务
+# 会因为等它注册超时而全部被跳过。
+[[service]]
+path = "/vendor/bin/hw/android.hardware.gatekeeper-service-qti"
+# libqtigatekeeper.so 在 hw/ 子目录里，不加就 DT_NEEDED 找不到
+libraries = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw"]
+ready_service = "android.hardware.gatekeeper.IGatekeeper/default"
+# Turbo 6V (SM7635) 是 manifest_volcano.xml；Turbo 6 (SM8735) 平台是 sun，
+# 对应 manifest_sun.xml。TODO: 待真机确认文件名与声明格式。
+description = "/vendor/etc/vintf/manifest_sun.xml"
+user = "system"
+groups = ["system"]
+
+# 振动 HAL（awinic AW8697-class 芯片）。它比直接写 sysfs 多一件事：能播
+# /odm/firmware 下那批 RTP 波形（每档 5 个频率版本），也就是系统的花式
+# 触感。依赖 17 个库，全在 /odm/lib64 与 /vendor/lib64。
+#
+# 不设 ready_service：它起不来也不该拖住后面的服务，Skyward 自己写
+# sysfs 的 gain/activate 仍在，基础震动不受影响。
+[[service]]
+path = "/odm/bin/hw/vendor.oplus.hardware.vibrator-service"
+libraries = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw", "/odm/lib64"]
+user = "system"
+groups = ["system"]
+
+
+# ---- 设备节点属主 ----
+#
+# recovery 的 ueventd 起设备节点时一律给 root，而 TEE 的守护和 WLAN 的
+# supplicant 都不以 root 跑。原厂 init 在 fs 阶段就把这些节点交出去，
+# recovery 不跑那些行，所以在这里补上。
+#
+# 最关键的是 RPMB：如果它是 root 的，system 身份的 qseecomd 打不开它，
+# gatekeeper 的 TA 起来时读不到存在里面的东西，会把系统里注册过的
+# 所有凭据（PIN/密码/图案）都判为无效 —— 表现为 data 解密直接失败。
+
+# UFS RPMB well-known unit（实测 crw------- system system）
+[[owners]]
+user = "system"
+group = "system"
+mode = 0o600
+paths = ["/dev/0:0:0:49476"]
+
+# QSEECOM 的 DMA 堆（实测 cr--r--r-- system system）
+[[owners]]
+user = "system"
+group = "system"
+mode = 0o444
+paths = [
+    "/dev/dma_heap/qcom,qseecom",
+    "/dev/dma_heap/qcom,qseecom-ta",
+]
+
+# QCE 加密引擎（实测 crw-rw---- system drmrpc）
+# 只在 qce 驱动加载后才会出现。bring_up 跑在 2.5 秒，驱动常常还没把它
+# 建出来，wait_file 等满 5 秒后抛错，后面 hand_over 与全部服务都不执行。
+# 触摸与它无关，先不在这里等它：等哪天 data 解密那条链要用，另行处理。
+# [[owners]]
+# user = "system"
+# group = "drmrpc"
+# mode = 0o660
+# paths = ["/dev/qce"]
+
+# 触摸的两个节点（实测都是 system:system 0660）。
+# HAL 起来时会打开 /dev/hbp_core 和 /dev/hbp0 两个，缺一个就报错。
+[[owners]]
+user = "system"
+group = "system"
+mode = 0o660
+paths = ["/dev/hbp0", "/dev/hbp_core"]
+
+# WLAN 主节点（实测 crw-rw---- wifi wifi）
+# 只有在 WLAN 驱动把网卡拉起来之后才会出现；rfkill 找不到时驱动起不来，
+# 这个节点就不存在，wait_file 照样等满 5 秒然后中断。触摸不依赖它。
+# [[owners]]
+# user = "wifi"
+# group = "wifi"
+# mode = 0o660
+# paths = ["/dev/wlan"]
+
+# ---- 更新 ----
+
+
+[update]
+# 一加/OPPO 的组件更新服务器。认 allawntech.com 的走 oplus 那一路的加密问法。
+server = "https://component-ota-cn.allawntech.com"
+
+# ---- 打包时用来取原厂 recovery ----
+#
+# 这个 fork 的 packer 支持从官方更新包流式取 recovery 分区：给出完整包
+# 的地址，它只读需要的那一段，再核 SHA256。地址填组件服务器，packer 会
+# 走 oplus 那一路问出真地址；也可以直接填 CDN 直链（用 ota_fetch.py 生成）。
+#
+# 现在打 v6/v7 用的是本地 stock-recovery.img，这三项留着备用。
+
+# ---- 原厂包说明（不写 [stock] 段）----
+#
+# skyward-pack 的 [stock] 段要求 package 是「文件名含版本号、以 .zip 结尾」
+# 的直链，一加的组件服务器只给门禁地址，格式对不上。
+#
+# 现在打包用 --stock stock-recovery.img，SHA256
+#   98fd37392ff4bef74284364bb0146429115559322933d535404df5a571569aa8
+# 与官方完整包里 recovery 分区的值一致，来源是手机自己的分区备份。
+#
+# 要自动取原厂包时，用 ota_fetch.py 生成 CDN 直链，再临时填 [stock]：
+#   [stock]
+#   version = "PLU110_16.0.10.600(CN01)"
+#   package = "<ota_fetch.py 给出的 gauss-compota...zip?... 直链>"
+#   recovery = "98fd37392ff4bef74284364bb0146429115559322933d535404df5a571569aa8"
